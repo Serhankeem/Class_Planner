@@ -4,12 +4,28 @@ import 'pretendard/dist/web/variable/pretendardvariable.css'
 import './style.css'
 import { addDays, demo, localDate } from './demo.ts'
 import { EditForm, Modal, type Editor } from './editors.tsx'
-import { basisNames, empty, plan, validDate, type Data } from './planner.ts'
+import { basisNames, empty, plan, validDate, type Course, type Data, type Item, type Session } from './planner.ts'
 import { csv, download, load, readBackup, write, type Snapshot, type Workspace } from './storage.ts'
 
-const nav = { plan: '준비 계획', classes: '클래스 관리', schedule: '수업 일정', inventory: '재고 관리', data: '데이터 관리' }
+import { displayDate, Schedule, type CalendarView } from './schedule.tsx'
+
+const nav = { dashboard: '대시보드', schedule: '수업 일정', classes: '클래스 관리', inventory: '재고 관리', plan: '준비 계획', data: '설정' }
 type Page = keyof typeof nav
 const workspaces = { personal: '내 작업', workshop: '공방 예시', bakery: '베이킹 예시' }
+
+function preference(key: string, value?: string) {
+  try {
+    if (value !== undefined) localStorage.setItem('class-planner-' + key, value)
+    else return localStorage.getItem('class-planner-' + key)
+  } catch { /* UI preferences are optional. */ }
+}
+
+function preparationChecklist(result: ReturnType<typeof plan>, from: string, to: string) {
+  return [
+    ...result.materials.map(row => ({ ...row, detail: row.buy === '0' ? num(row.needed) + ' ' + row.item.unit + ' 준비' : num(row.buy) + ' ' + row.item.unit + ' 구매' })),
+    ...result.tools.map(row => ({ ...row, detail: row.shortage === '0' ? num(row.needed) + '개 준비' : num(row.shortage) + '개 추가 확보' })),
+  ].map(row => ({ ...row, key: JSON.stringify([from, to, row.item.id, row.item.kind, row.item.unit, row.needed, row.stock, row.detail]) }))
+}
 
 function num(value: string | number) {
   const [whole, fraction] = String(value).split('.')
@@ -33,7 +49,7 @@ function upsert<T extends { id: string }>(rows: T[], edited: T) {
 }
 
 function App() {
-  const [page, setPage] = useState<Page>('plan')
+  const [page, setPage] = useState<Page>('dashboard')
   const [workspace, setWorkspace] = useState<Workspace>(() => {
     try {
       const saved = localStorage.getItem('class-planner-space')
@@ -41,15 +57,19 @@ function App() {
     } catch { /* IndexedDB availability is surfaced on load. */ }
     return 'personal'
   })
+  const [onboarded, setOnboarded] = useState(() => preference('onboarded') === 'yes')
+  const [calendarView, setCalendarView] = useState<CalendarView>(() => preference('calendar-view') === 'month' ? 'month' : 'week')
+  const [calendarDate, setCalendarDate] = useState(localDate)
+  const [search, setSearch] = useState('')
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
-  const [confirm, setConfirm] = useState<{ text: string; action: () => Promise<void> } | null>(null)
+  const [confirm, setConfirm] = useState<{ text: string; label?: string; action: () => Promise<void> } | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
-  const [from, setFrom] = useState(localDate)
-  const [to, setTo] = useState(() => addDays(localDate(), 6))
+  const [from, setFrom] = useState(() => preference('plan-from-' + workspace) || localDate())
+  const [to, setTo] = useState(() => preference('plan-to-' + workspace) || addDays(localDate(), 6))
   const [inventoryKind, setInventoryKind] = useState<'material' | 'tool'>('material')
   const upload = useRef<HTMLInputElement>(null)
 
@@ -63,7 +83,28 @@ function App() {
   const data = snapshot?.data ?? empty()
   const lookup = new Map(data.classes.map(course => [course.id, course]))
   const rangeValid = validDate(from) && validDate(to) && from <= to
-  const result = rangeValid ? plan(data, from, to) : null
+  const result = page === 'plan' && rangeValid ? plan(data, from, to) : null
+  const today = localDate()
+  const upcomingEnd = addDays(today, 6)
+  const dashboard = page === 'dashboard' ? plan(data, today, upcomingEnd) : null
+
+  useEffect(() => {
+    if (rangeValid) {
+      preference('plan-from-' + workspace, from)
+      preference('plan-to-' + workspace, to)
+    }
+  }, [from, to, rangeValid, workspace])
+
+  function finishOnboarding() {
+    setOnboarded(true)
+    preference('onboarded', 'yes')
+  }
+
+  function showUpcomingPlan() {
+    setFrom(today)
+    setTo(upcomingEnd)
+    setPage('plan')
+  }
 
   async function persist(next: Data, space = workspace, published?: Snapshot) {
     if (pending.current || (!snapshot && !published)) throw new Error('저장이 진행 중입니다. 잠시 후 다시 시도하세요.')
@@ -84,6 +125,8 @@ function App() {
     setNotice('')
     setEditor(null)
     setWorkspace(space)
+    setFrom(preference('plan-from-' + space) || today)
+    setTo(preference('plan-to-' + space) || upcomingEnd)
     try { localStorage.setItem('class-planner-space', space) } catch { /* Selection is optional. */ }
   }
 
@@ -105,12 +148,24 @@ function App() {
     setEditor({ kind: 'course', row: { id: crypto.randomUUID(), name: '', cleanup: 0, rules: [] } })
   }
 
-  function addSession() {
+  function addSession(date = today, classId?: string) {
     if (!data.classes.length) { setPage('classes'); addClass(); return }
     setEditor({ kind: 'session', row: {
-      id: crypto.randomUUID(), classId: data.classes[0].id, date: validDate(from) ? from : localDate(),
+      id: crypto.randomUUID(), classId: classId ?? data.classes[0].id, date,
       start: '10:00', end: '11:00', people: 1, canceled: false,
     } })
+  }
+
+  function duplicate(course: Course) {
+    setEditor({ kind: 'course', row: { ...course, id: crypto.randomUUID(), name: course.name.slice(0, 117) + ' 복사' } })
+  }
+
+  function quickStock(item: Item) {
+    setEditor({ kind: 'item', row: item, stockOnly: true })
+  }
+
+  function editSession(row: Session) {
+    setEditor({ kind: 'session', row })
   }
 
   function addItem() {
@@ -125,8 +180,13 @@ function App() {
       const saved = await load(kind)
       if (saved.revision === 0) await persist(demo(kind, localDate()), kind, saved)
       switchSpace(kind)
-      setFrom(localDate())
-      setTo(addDays(localDate(), 6))
+      const next = saved.data.sessions.filter(row => !row.canceled).map(row => row.date).sort()
+      const start = next.length && !next.some(date => date >= today && date <= upcomingEnd)
+        ? next.find(date => date >= today) ?? next[0] : today
+      setFrom(start)
+      setTo(addDays(start, 6))
+      setCalendarDate(start)
+      finishOnboarding()
       setPage('plan')
     } catch (err) { setError(String(err instanceof Error ? err.message : err)) }
   }
@@ -156,21 +216,21 @@ function App() {
     } catch (err) { setError('복원할 수 없습니다. ' + (err instanceof Error ? err.message : '파일을 확인하세요.')) }
   }
 
-  const shortageCount = result?.materials.filter(row => row.shortage !== '0').length ?? 0
-  const toolCount = result?.tools.filter(row => row.shortage !== '0').length ?? 0
-  const checklist = result ? [
-    ...result.materials.map(row => ({ ...row, detail: row.buy === '0' ? num(row.needed) + ' ' + row.item.unit + ' 준비' : num(row.buy) + ' ' + row.item.unit + ' 구매' })),
-    ...result.tools.map(row => ({ ...row, detail: row.shortage === '0' ? num(row.needed) + '개 준비' : num(row.shortage) + '개 추가 확보' })),
-  ].map(row => ({ ...row, key: JSON.stringify([from, to, row.item.id, row.item.kind, row.item.unit, row.needed, row.stock, row.detail]) })) : []
+  const checklist = result ? preparationChecklist(result, from, to) : []
   const checkedCount = checklist.filter(row => data.checked.includes(row.key)).length
+  const dashboardChecklist = dashboard ? preparationChecklist(dashboard, today, upcomingEnd) : []
+  const dashboardChecked = dashboardChecklist.filter(row => data.checked.includes(row.key)).length
+  const onboarding = !onboarded && workspace === 'personal' && !data.items.length && !data.classes.length && !data.sessions.length
+  const visibleItems = data.items.filter(row => row.kind === inventoryKind && row.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
 
   return <div className="shell">
+    <a className="skip-link" href="#content">본문으로 이동</a>
     <aside className="sidebar">
-      <button className="brand" onClick={() => setPage('plan')}>클래스 플래너</button>
-      <div className="space-picker"><label htmlFor="space">작업 공간</label><select id="space" value={workspace} disabled={busy || !snapshot}
+      <button className="brand" onClick={() => setPage('dashboard')}>클래스 플래너</button>
+      <div className="space-picker"><label htmlFor="space">작업 공간</label><select id="space" aria-label="작업 공간" value={workspace} disabled={busy || !snapshot}
         onChange={event => {
           const space = event.target.value as Workspace
-          if (space === 'personal') switchSpace(space)
+          if (space === 'personal') { switchSpace(space); setCalendarDate(today); setPage('dashboard') }
           else void openDemo(space)
         }}><option value="personal">내 작업</option>{workspace !== 'personal' && <option value={workspace}>{workspaces[workspace]}</option>}</select></div>
       <nav aria-label="주 메뉴">{(Object.keys(nav) as Page[]).map(key =>
@@ -178,19 +238,60 @@ function App() {
           onClick={() => { setPage(key); setError(''); setNotice('') }}>{nav[key]}</button>)}</nav>
       <div className="side-footer"><span>공개 데모</span><span>이 브라우저에 저장</span></div>
     </aside>
-    <main>
+    <main id="content" tabIndex={-1}>
       <header className="page-header">
         <div><h1>{nav[page]}</h1><span className={'context' + (workspace === 'personal' ? '' : ' sample')}>{workspace === 'personal' ? '내 작업 공간' : workspaces[workspace] + ' · 가상 데이터'}</span><span className="mobile-demo">공개 데모</span></div>
         <div className="header-actions">
-          {page === 'plan' && <><button disabled={!snapshot || !result} onClick={exportCsv}>CSV 내보내기</button><button className="primary" disabled={!snapshot || busy} onClick={addSession}>+ 일정 추가</button></>}
-          {page === 'schedule' && <button className="primary" disabled={!snapshot || busy} onClick={addSession}>+ 일정 추가</button>}
+          {page === 'dashboard' && <><button disabled={!snapshot} onClick={showUpcomingPlan}>준비 계획 확인</button><button className="primary" disabled={!snapshot || busy} onClick={() => addSession()}>+ 수업 추가</button></>}
+          {page === 'plan' && <button disabled={!snapshot || !result} onClick={exportCsv}>CSV 내보내기</button>}
+          {page === 'schedule' && <button className="primary" disabled={!snapshot || busy} onClick={() => addSession(calendarDate)}>+ 일정 추가</button>}
           {page === 'classes' && <button className="primary" disabled={!snapshot || busy} onClick={addClass}>+ 클래스 추가</button>}
           {page === 'inventory' && <button className="primary" disabled={!snapshot || busy} onClick={addItem}>+ 재고 추가</button>}
         </div>
       </header>
       {error && <p className="error" role="alert">{error}</p>}
-      {notice && <span className="sr-only" role="status">{notice}</span>}
+      {notice && <p className="notice" role="status">{notice}</p>}
       {!snapshot ? (!error && <p>불러오는 중…</p>) : <>
+        {page === 'dashboard' && dashboard && <>
+          {onboarding && <section className="welcome" aria-labelledby="welcome-title">
+            <h2 id="welcome-title">첫 수업 준비를 시작하세요</h2>
+            <p>재료와 재고를 등록하고 수업 일정을 잡으면, 필요한 준비량과 구매 목록을 계산합니다.</p>
+            <div className="header-actions">
+              <button className="primary" onClick={() => { finishOnboarding(); setPage('inventory') }}>직접 시작하기</button>
+              <button disabled={busy} onClick={() => void openDemo('workshop')}>공방 예시 체험</button>
+              <button disabled={busy} onClick={() => void openDemo('bakery')}>베이킹 예시 체험</button>
+              <button className="quiet" onClick={finishOnboarding}>건너뛰기</button>
+            </div>
+          </section>}
+          {!onboarding && !data.sessions.length && <div className="workflow">
+            <strong>첫 수업 등록</strong>
+            <button onClick={() => setPage('inventory')}>재고 등록</button>
+            <button onClick={() => setPage('classes')}>클래스 설정</button>
+            <button onClick={() => setPage('schedule')}>일정 등록</button>
+          </div>}
+          <div className="section-head summary-heading"><h2>오늘부터 7일</h2><span>{today} – {upcomingEnd}</span></div>
+          <dl className="metrics">
+            <div><dt>예정 수업</dt><dd>{num(dashboard.active.length)}<small> 회</small></dd></div>
+            <div><dt>예약 인원</dt><dd>{num(dashboard.people)}<small> 명</small></dd></div>
+            <div><dt>부족 재료</dt><dd>{num(dashboard.materials.filter(row => row.shortage !== '0').length)}<small> 종</small></dd></div>
+            <div><dt>부족 도구</dt><dd>{num(dashboard.tools.filter(row => row.shortage !== '0').length)}<small> 종</small></dd></div>
+          </dl>
+          <div className="dashboard-grid">
+            <section><div className="section-head"><h2>오늘 및 예정된 수업</h2><button className="quiet" onClick={() => setPage('schedule')}>일정 관리</button></div>
+              <Table headers={['클래스', '날짜 및 시간', '예약 인원']} emptyText="예정된 수업이 없습니다.">
+                {dashboard.active.map(row => <tr key={row.id}><th scope="row"><button className="quiet text-action" onClick={() => editSession(row)}>{lookup.get(row.classId)?.name}</button></th>
+                  <td>{row.date === today ? '오늘' : displayDate(row.date)} · {row.start}</td><td>{num(row.people)}명</td></tr>)}
+              </Table>
+            </section>
+            <section className="dashboard-prep">
+              <div className="section-head"><h2>준비 진행률</h2><span>{dashboardChecked} / {dashboardChecklist.length} 완료</span></div>
+              {dashboardChecklist.length ? <progress aria-label="준비 체크리스트 진행률" value={dashboardChecked} max={dashboardChecklist.length} /> : <p className="muted">이 기간에 준비할 항목이 없습니다.</p>}
+              <ul className="short-list">{[...dashboard.materials, ...dashboard.tools].filter(row => row.shortage !== '0').map(row =>
+                <li key={row.item.id}><span>{row.item.name}</span><strong className="shortage">{num(row.shortage)} {row.item.unit} 부족</strong></li>)}</ul>
+              <button onClick={showUpcomingPlan}>구매 목록 및 체크리스트</button>
+            </section>
+          </div>
+        </>}
         {page === 'plan' && <>
           <div className="toolbar">
             <div className="date-fields">
@@ -201,17 +302,10 @@ function App() {
             <button onClick={() => { setFrom(localDate()); setTo(addDays(localDate(), 6)) }}>오늘부터 7일</button>
           </div>
           {!result ? <p className="error" role="alert">시작일과 종료일을 확인하세요.</p> : <>
-            <dl className="metrics">
-              <div><dt>예정 수업</dt><dd>{num(result.active.length)}<small> 회</small></dd></div>
-              <div><dt>예약 인원</dt><dd>{num(result.people)}<small> 명</small></dd></div>
-              <div><dt>구매 필요 재료</dt><dd>{num(shortageCount)}<small> 종</small></dd></div>
-              <div><dt>부족한 도구</dt><dd>{num(toolCount)}<small> 종</small></dd></div>
-            </dl>
-            {!data.sessions.length && workspace === 'personal' && <div className="onboard"><span>첫 수업을 등록하거나 예시 데이터로 준비 계획을 확인하세요.</span><button onClick={() => setPage('data')}>예시 데이터 보기</button></div>}
             <section>
-              <div className="section-head"><h2>재료 준비 및 구매</h2><span>{result.materials.length}개 항목</span></div>
+              <div className="section-head"><h2>통합 구매 목록</h2><span>기간 전체 재료 · {result.materials.length}개 항목</span></div>
               <Table headers={['재료', '단위', '전체 필요량', '보유 재고', '부족량', '실제 구매량']} emptyText="이 기간에 준비할 재료가 없습니다.">
-                {result.materials.map(row => <tr key={row.item.id}><th scope="row">{row.item.name}</th><td>{row.item.unit}</td>
+                {result.materials.map(row => <tr key={row.item.id}><th scope="row"><button className="quiet text-action" onClick={() => quickStock(row.item)} aria-label={row.item.name + ' 보유량 수정'} title="보유량 수정">{row.item.name}</button></th><td>{row.item.unit}</td>
                   <td>{num(row.needed)}</td><td>{num(row.stock)}</td><td className={row.shortage !== '0' ? 'shortage' : ''}>{num(row.shortage)}</td>
                   <td className="purchase">{row.buy === '0' ? '—' : <>{num(row.buy)} <small>({num(row.packs)}포장)</small></>}</td></tr>)}
               </Table>
@@ -224,11 +318,11 @@ function App() {
               </Table>
             </section>
             <section>
-              <div className="section-head"><h2>수업 현황</h2><button className="quiet" onClick={() => setPage('schedule')}>일정 관리</button></div>
-              <Table headers={['클래스', '날짜', '시간', '예약 인원', '상태']} emptyText="이 기간에 등록된 수업이 없습니다.">
-                {result.sessions.map(row => <tr key={row.id}><th scope="row">{lookup.get(row.classId)?.name}</th><td>{row.date}</td>
-                  <td>{row.start}–{row.end}</td><td>{num(row.people)}명</td><td>{row.canceled ? '취소' : '예정'}</td></tr>)}
-              </Table>
+              <div className="section-head"><h2>수업별 재료 준비량</h2><button className="quiet" onClick={() => { setCalendarDate(from); setPage('schedule') }}>일정 관리</button></div>
+              <p className="muted section-note">수업별 필요량입니다. 재고 차감과 포장 수량은 통합 구매 목록에서 확인하세요.</p>
+              {result.sessions.length ? <div className="session-prep">
+                {result.sessions.map(row => <SessionMaterials key={row.id} data={data} session={row} course={lookup.get(row.classId)} />)}
+              </div> : <p className="empty-panel">이 기간에 등록된 수업이 없습니다.</p>}
             </section>
             <section>
               <div className="section-head"><h2>준비 완료 체크리스트</h2><span>{checkedCount} / {checklist.length} 완료</span></div>
@@ -242,31 +336,40 @@ function App() {
           </>}
         </>}
         {page === 'classes' && <section>
+          <div className="workflow"><span>{data.items.length ? '클래스를 설정한 뒤 일정에 등록하세요.' : '수업에 사용할 재료와 도구를 먼저 등록하세요.'}</span>
+            <button onClick={() => setPage(data.items.length ? 'schedule' : 'inventory')}>{data.items.length ? '수업 일정으로' : '재고 관리로'}</button></div>
           <Table headers={['클래스', '재료 및 도구', '정리 시간', '관리']} emptyText="등록된 클래스가 없습니다.">
-            {data.classes.map(row => <tr key={row.id}><th scope="row">{row.name}</th><td className="wrap-cell">{row.rules.length ? row.rules.map(rule => {
+            {data.classes.map(row => <tr key={row.id}><th scope="row">{row.name}</th><td className="wrap-cell">{row.rules.length ? row.rules.map((rule, index) => {
               const item = data.items.find(candidate => candidate.id === rule.itemId)
-              return item?.name + ' · ' + basisNames[rule.basis] + ' ' + rule.amount + rule.unit
-            }).join(' / ') : '—'}</td><td>{row.cleanup}분</td><td><RowActions edit={() => setEditor({ kind: 'course', row })} remove={() => remove('classes', row.id, row.name)} /></td></tr>)}
+              return <span className="rule-line" key={index}>{item?.name} <small>{item?.kind === 'tool' ? '도구' : '재료'} · {basisNames[rule.basis]} {rule.amount}{rule.unit}{rule.basis === 'group' || rule.basis === 'batch' ? ' / ' + rule.size + '명' : ''}{rule.buffer !== '0' ? ' · 여유 ' + rule.buffer + '%' : ''}</small></span>
+            }) : '—'}</td><td>{row.cleanup}분</td><td><RowActions edit={() => setEditor({ kind: 'course', row })} remove={() => remove('classes', row.id, row.name)} /><div className="row-actions"><button className="quiet" onClick={() => duplicate(row)}>복제</button>
+              <button className="quiet" onClick={() => addSession(today, row.id)}>일정 추가</button></div></td></tr>)}
           </Table>
         </section>}
-        {page === 'schedule' && <section>
-          <Table headers={['클래스', '날짜', '시간', '예약 인원', '상태', '관리']} emptyText="등록된 일정이 없습니다.">
-            {[...data.sessions].sort((a, b) => (a.date + a.start).localeCompare(b.date + b.start)).map(row => <tr key={row.id}>
-              <th scope="row">{lookup.get(row.classId)?.name}</th><td>{row.date}</td><td>{row.start}–{row.end}</td><td>{num(row.people)}명</td>
-              <td>{row.canceled ? '취소' : '예정'}</td><td><RowActions edit={() => setEditor({ kind: 'session', row })} remove={() => remove('sessions', row.id, row.date + ' ' + row.start + ' 수업')} /></td></tr>)}
-          </Table>
-        </section>}
+        {page === 'schedule' && <>
+          <Schedule sessions={data.sessions} courses={lookup} date={calendarDate} view={calendarView}
+            onDate={setCalendarDate} onView={view => { setCalendarView(view); preference('calendar-view', view) }}
+            add={addSession} edit={editSession} openPlan={(start, end) => {
+              setFrom(start)
+              setTo(end)
+              setPage('plan')
+            }} />
+        </>}
         {page === 'inventory' && <section>
-          <div className="segmented" aria-label="재고 유형"><button aria-pressed={inventoryKind === 'material'} onClick={() => setInventoryKind('material')}>재료</button>
-            <button aria-pressed={inventoryKind === 'tool'} onClick={() => setInventoryKind('tool')}>도구</button></div>
-          <Table headers={['이름', '보유량', '구매 포장량', '연결된 클래스', '관리']} emptyText="등록된 재고가 없습니다.">
-            {data.items.filter(row => row.kind === inventoryKind).map(row => <tr key={row.id}>
-              <th scope="row">{row.name}</th><td>{num(row.stock)} {row.unit}</td><td>{row.kind === 'material' ? num(row.pack) + ' ' + row.unit : '—'}</td>
+          <div className="inventory-tools"><div className="segmented" aria-label="재고 유형"><button aria-pressed={inventoryKind === 'material'} onClick={() => setInventoryKind('material')}>재료</button>
+            <button aria-pressed={inventoryKind === 'tool'} onClick={() => setInventoryKind('tool')}>공용 도구</button></div>
+            <label className="search-label">재고 검색 <input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder="이름으로 검색" /></label>
+          </div>
+          <Table headers={['이름', '보유량', '구매 포장량', '연결된 클래스', '관리']} emptyText={search.trim() ? "검색 결과가 없습니다." : "등록된 재고가 없습니다."}>
+            {visibleItems.map(row => <tr key={row.id}>
+              <th scope="row">{row.name}</th><td><button className="quiet text-action" aria-label={row.name + ' 보유량 수정'} onClick={() => quickStock(row)}>{num(row.stock)} {row.unit}</button></td><td>{row.kind === 'material' ? num(row.pack) + ' ' + row.unit : '—'}</td>
               <td>{data.classes.filter(course => course.rules.some(rule => rule.itemId === row.id)).map(course => course.name).join(', ') || '—'}</td>
               <td><RowActions edit={() => setEditor({ kind: 'item', row })} remove={() => remove('items', row.id, row.name)} /></td></tr>)}
           </Table>
+          <div className="workflow"><span>등록한 재료와 도구를 클래스에 연결하세요.</span><button onClick={() => setPage('classes')}>클래스 관리로</button></div>
         </section>}
         {page === 'data' && <>
+          <section className="data-section"><h2>브라우저 저장</h2><p>데이터는 현재 브라우저에 저장되며 다른 기기와 동기화되지 않습니다. 브라우저 데이터를 지우기 전에 JSON 백업을 내려받으세요.</p></section>
           <section className="data-section"><h2>백업 및 복원</h2><p>현재 공간의 재고, 클래스, 일정, 체크리스트를 JSON 파일로 저장합니다.</p>
             <div className="header-actions"><button onClick={() => download('class-planner-' + workspace + '-' + localDate() + '.json',
               JSON.stringify({ version: 1, workspace, data }, null, 2), 'application/json')}>JSON 백업</button>
@@ -281,10 +384,21 @@ function App() {
             <div className="header-actions"><button disabled={busy} onClick={() => void openDemo('workshop')}>공방 예시 열기</button>
               <button disabled={busy} onClick={() => void openDemo('bakery')}>베이킹 예시 열기</button></div>
           </section>
+          {workspace === 'personal' && <section className="data-section"><h2>내 작업 초기화</h2><p>내 작업의 재고, 클래스, 일정 및 체크리스트를 지웁니다.</p>
+            <button className="danger" disabled={busy} onClick={() => setConfirm({
+              text: '내 작업의 모든 데이터를 삭제할까요? 복원하려면 별도의 JSON 백업이 필요합니다.',
+              label: '내 작업 데이터 삭제',
+              action: async () => { await persist(empty()); setNotice('내 작업을 초기화했습니다.') },
+            })}>내 작업 초기화</button>
+          </section>}
         </>}
       </>}
     </main>
-    {editor && <EditForm editor={editor} data={data} save={save} close={() => setEditor(null)} />}
+    {editor && <EditForm editor={editor} data={data} save={save} close={() => setEditor(null)}
+      remove={editor.kind === 'session' && data.sessions.some(row => row.id === editor.row.id) ? () => {
+        setEditor(null)
+        remove('sessions', editor.row.id, editor.row.date + ' ' + editor.row.start + ' 수업')
+      } : undefined} />}
     {confirm && <Modal title="변경 확인" close={() => { if (!busy) setConfirm(null) }}>
       <div className="dialog-body"><p>{confirm.text}</p></div>
       <div className="dialog-foot"><button disabled={busy} onClick={() => setConfirm(null)}>닫기</button>
@@ -292,9 +406,20 @@ function App() {
           try { await confirm.action() }
           catch (err) { setError(err instanceof Error ? err.message : '작업을 완료하지 못했습니다.') }
           finally { setConfirm(null) }
-        }}>확인</button></div>
+        }}>{confirm.label ?? '확인'}</button></div>
     </Modal>}
   </div>
+}
+
+function SessionMaterials({ data, session, course }: { data: Data; session: Session; course?: Course }) {
+  const [expanded, setExpanded] = useState(false)
+  const materials = expanded ? plan({ ...data, sessions: [session] }, session.date, session.date).materials : []
+  return <details onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary><strong>{course?.name}</strong><span>{displayDate(session.date)} · {session.start} · {num(session.people)}명{session.canceled ? ' · 취소' : ''}</span></summary>
+    {expanded && <Table headers={['재료', '수업 필요량']} emptyText="이 수업에 준비할 재료가 없습니다.">
+      {materials.map(row => <tr key={row.item.id}><th scope="row">{row.item.name}</th><td>{num(row.needed)} {row.item.unit}</td></tr>)}
+    </Table>}
+  </details>
 }
 
 createRoot(document.getElementById('root')!).render(<App />)
