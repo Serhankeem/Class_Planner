@@ -1,15 +1,16 @@
 import { useRef, useState } from 'react'
 import { basisNames, bases, units, type Item, type Unit } from './planner.ts'
 import { blankMaterial, type Draft, type Material, type calculateDraft } from './quick-plan.ts'
+import { StockPicker } from './stock-picker.tsx'
 import { csv, download } from './storage.ts'
 
 type Calculation = ReturnType<typeof calculateDraft>
 const quantityFields = { type: 'text', inputMode: 'decimal' } as const
 const display = (value?: string) => value === undefined ? '—' : value
 
-export function QuickWorkspace({ draft, calculation, items, templateCount, change, save, templates, exported }: {
+export function QuickWorkspace({ draft, calculation, items, templateCount, change, save, templates, exported, saveStock }: {
   draft: Draft; calculation: Calculation; items: Item[]; templateCount: number
-  change: (draft: Draft) => void; save: () => Promise<void>; templates: () => void; exported: () => void
+  change: (draft: Draft) => void; save: () => Promise<void>; templates: () => void; exported: () => void; saveStock: (item: Item) => Promise<void>
 }) {
   const [table, setTable] = useState(false)
   const [collapsed, setCollapsed] = useState<string[]>([])
@@ -112,18 +113,11 @@ export function QuickWorkspace({ draft, calculation, items, templateCount, chang
             </div>
           </div>
           {!hidden && <>
-            {available.length > 0 && <label className="quick-stock-source">기존 재고에서 값 가져오기<select
-              value={available.some(item => item.id === material.inventoryId) ? material.inventoryId : ''}
-              onChange={e => {
-                const item = available.find(candidate => candidate.id === e.target.value)
-                update(item ? { ...material, inventoryId: item.id, name: item.name, unit: item.unit, stock: item.stock,
-                  pack: item.pack, ...(item.unit !== material.unit ? { amount: '', actualNeeded: '', actualBuy: '' } : {}) }
-                  : { ...material, inventoryId: '' })
-              }}>
-              <option value="">직접 입력</option>{available.map(item => <option key={item.id} value={item.id}
-                disabled={draft.materials.some(candidate => candidate.id !== material.id && candidate.inventoryId === item.id)}>
-                {item.name} · {item.stock} {item.unit}</option>)}
-            </select></label>}
+            <StockPicker material={material} available={available} used={draft.materials.filter(row => row.id !== material.id).map(row => row.inventoryId)}
+              save={saveStock} select={item => update(item ? {
+                ...material, inventoryId: item.id, name: item.name, unit: item.unit, stock: item.stock, pack: item.pack,
+                ...(item.unit !== material.unit ? { amount: '', actualNeeded: '', actualBuy: '' } : {}),
+              } : { ...material, inventoryId: '' })} />
             <div className="quick-fields">
               <label>재료명<input ref={node => {
                 if (node && focusNext.current === material.id) { node.focus(); focusNext.current = '' }
