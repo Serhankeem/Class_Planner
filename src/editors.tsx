@@ -17,8 +17,8 @@ export function Modal({ title, children, close }: { title: string; children: Rea
 
 const decimalPattern = '[0-9]{1,12}([.][0-9]{1,6})?'
 
-export function EditForm({ editor, data, save, close, remove }: {
-  editor: Editor; data: Data; save: (editor: Editor) => Promise<void>; close: () => void; remove?: () => void
+export function EditForm({ editor, data, save, close, remove, inline, saveAndSchedule, onDraft }: {
+  editor: Editor; data: Data; save: (editor: Editor) => Promise<void>; close: () => void; remove?: () => void; inline?: boolean; saveAndSchedule?: (editor: Editor) => Promise<void>; onDraft?: (editor: Editor) => void
 }) {
   const [draft, setDraft] = useState(editor)
   const [error, setError] = useState('')
@@ -29,31 +29,44 @@ export function EditForm({ editor, data, save, close, remove }: {
   const existing = data.items.some(x => x.id === draft.row.id) || data.classes.some(x => x.id === draft.row.id) ||
     data.sessions.some(x => x.id === draft.row.id)
 
-  async function submit(event: FormEvent) {
+  function update(next: Editor) {
+    setDraft(next)
+    onDraft?.(next)
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setBusy(true)
     setError('')
-    try { await save(draft); close() }
+    try {
+      if (saveAndSchedule && (event.nativeEvent as SubmitEvent).submitter?.getAttribute('value') === 'schedule') {
+        await saveAndSchedule(draft)
+      } else { await save(draft); close() }
+    }
     catch (err) { setError(err instanceof Error ? err.message : '저장하지 못했습니다.') }
     finally { setBusy(false) }
   }
 
-  return <Modal title={stockOnly ? '보유량 수정' : name + (existing ? ' 수정' : ' 추가')} close={() => { if (!busy) close() }}>
-    <form onSubmit={submit}>
+  const title = stockOnly ? '보유량 수정' : name + (existing ? ' 수정' : ' 추가')
+  const form = <form aria-label={title} onSubmit={submit}>
       <div className="dialog-body">
         {kind === 'item' && (stockOnly ? <div className="fields">
           <label className="full">{draft.row.name} · 보유량 ({draft.row.unit})
             <input autoFocus required inputMode="decimal" pattern={decimalPattern} value={draft.row.stock}
-              onChange={e => setDraft({ ...draft, row: { ...draft.row, stock: e.target.value } })} />
+              onChange={e => update({ ...draft, row: { ...draft.row, stock: e.target.value } })} />
           </label>
-        </div> : <ItemFields item={draft.row} existing={existing} change={(row) => setDraft({ kind, row })} />)}
-        {kind === 'course' && <CourseFields course={draft.row} items={data.items} change={(row) => setDraft({ ...draft, row })} />}
-        {kind === 'session' && <SessionFields session={draft.row} courses={data.classes} change={(row) => setDraft({ kind, row })} />}
+        </div> : <ItemFields item={draft.row} existing={existing} change={(row) => update({ kind, row })} />)}
+        {kind === 'course' && <CourseFields course={draft.row} items={data.items} change={(row) => update({ ...draft, row })} />}
+        {kind === 'session' && <SessionFields session={draft.row} courses={data.classes} change={(row) => update({ kind, row })} />}
         {error && <p className="error" role="alert">{error}</p>}
       </div>
-      <div className="dialog-foot">{remove && <button type="button" className="danger dialog-delete" disabled={busy} onClick={remove}>일정 삭제</button>}<button type="button" disabled={busy} onClick={close}>닫기</button><button className="primary" disabled={busy}>저장</button></div>
+      <div className="dialog-foot">{remove && <button type="button" className="danger dialog-delete" disabled={busy} onClick={remove}>일정 삭제</button>}<button type="button" disabled={busy} onClick={close}>닫기</button><button className="primary" disabled={busy}>저장</button>
+        {saveAndSchedule && <button type="submit" value="schedule" disabled={busy}>저장 후 일정 추가</button>}</div>
     </form>
-  </Modal>
+  if (inline) return <section className="inline-editor" aria-label={title}>
+    <div className="dialog-head"><h2>{title}</h2></div>{form}
+  </section>
+  return <Modal title={title} close={() => { if (!busy) close() }}>{form}</Modal>
 }
 
 function ItemFields({ item, existing, change }: { item: Item; existing: boolean; change: (item: Item) => void }) {
