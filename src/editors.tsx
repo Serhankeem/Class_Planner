@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { bases, basisNames, compatible, units, type Course, type Data, type Item, type Rule, type Session, type Unit } from './planner.ts'
 
-export type Editor = { kind: 'item'; row: Item } | { kind: 'course'; row: Course } | { kind: 'session'; row: Session }
+export type Editor = { kind: 'item'; row: Item; stockOnly?: boolean } | { kind: 'course'; row: Course } | { kind: 'session'; row: Session }
 
 export function Modal({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -17,14 +17,15 @@ export function Modal({ title, children, close }: { title: string; children: Rea
 
 const decimalPattern = '[0-9]{1,12}([.][0-9]{1,6})?'
 
-export function EditForm({ editor, data, save, close }: {
-  editor: Editor; data: Data; save: (editor: Editor) => Promise<void>; close: () => void
+export function EditForm({ editor, data, save, close, remove }: {
+  editor: Editor; data: Data; save: (editor: Editor) => Promise<void>; close: () => void; remove?: () => void
 }) {
   const [draft, setDraft] = useState(editor)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const kind = draft.kind
   const name = kind === 'item' ? '재고' : kind === 'course' ? '클래스' : '일정'
+  const stockOnly = draft.kind === 'item' && draft.stockOnly
   const existing = data.items.some(x => x.id === draft.row.id) || data.classes.some(x => x.id === draft.row.id) ||
     data.sessions.some(x => x.id === draft.row.id)
 
@@ -37,15 +38,20 @@ export function EditForm({ editor, data, save, close }: {
     finally { setBusy(false) }
   }
 
-  return <Modal title={name + (existing ? ' 수정' : ' 추가')} close={() => { if (!busy) close() }}>
+  return <Modal title={stockOnly ? '보유량 수정' : name + (existing ? ' 수정' : ' 추가')} close={() => { if (!busy) close() }}>
     <form onSubmit={submit}>
       <div className="dialog-body">
-        {kind === 'item' && <ItemFields item={draft.row} existing={existing} change={(row) => setDraft({ kind, row })} />}
+        {kind === 'item' && (stockOnly ? <div className="fields">
+          <label className="full">{draft.row.name} · 보유량 ({draft.row.unit})
+            <input autoFocus required inputMode="decimal" pattern={decimalPattern} value={draft.row.stock}
+              onChange={e => setDraft({ ...draft, row: { ...draft.row, stock: e.target.value } })} />
+          </label>
+        </div> : <ItemFields item={draft.row} existing={existing} change={(row) => setDraft({ kind, row })} />)}
         {kind === 'course' && <CourseFields course={draft.row} items={data.items} change={(row) => setDraft({ kind, row })} />}
         {kind === 'session' && <SessionFields session={draft.row} courses={data.classes} change={(row) => setDraft({ kind, row })} />}
         {error && <p className="error" role="alert">{error}</p>}
       </div>
-      <div className="dialog-foot"><button type="button" disabled={busy} onClick={close}>닫기</button><button className="primary" disabled={busy}>저장</button></div>
+      <div className="dialog-foot">{remove && <button type="button" className="danger dialog-delete" disabled={busy} onClick={remove}>일정 삭제</button>}<button type="button" disabled={busy} onClick={close}>닫기</button><button className="primary" disabled={busy}>저장</button></div>
     </form>
   </Modal>
 }
