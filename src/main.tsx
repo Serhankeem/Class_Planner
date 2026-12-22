@@ -7,6 +7,7 @@ import { EditForm, Modal, type Editor } from './editors.tsx'
 import { basisNames, empty, plan, validDate, type Course, type Data, type Item, type Session } from './planner.ts'
 import { csv, download, load, readBackup, write, type Snapshot, type Workspace } from './storage.ts'
 
+import { applyConsent, checklistCompleted, consentKey, event as track, observeScreen, readConsent, type Consent } from './analytics.ts'
 import { displayDate, Schedule, type CalendarView } from './schedule.tsx'
 
 const nav = { dashboard: '대시보드', schedule: '수업 일정', classes: '클래스 관리', inventory: '재고 관리', plan: '준비 계획', data: '설정' }
@@ -49,6 +50,8 @@ function upsert<T extends { id: string }>(rows: T[], edited: T) {
 }
 
 function App() {
+  const [consent, setConsent] = useState(readConsent)
+  const setupStarted = useRef(preference('personal-setup') === 'started')
   const [page, setPage] = useState<Page>('dashboard')
   const [workspace, setWorkspace] = useState<Workspace>(() => {
     try {
@@ -68,10 +71,28 @@ function App() {
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
+  const openingDemo = useRef(false)
   const [from, setFrom] = useState(() => preference('plan-from-' + workspace) || localDate())
   const [to, setTo] = useState(() => preference('plan-to-' + workspace) || addDays(localDate(), 6))
   const [inventoryKind, setInventoryKind] = useState<'material' | 'tool'>('material')
   const upload = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    applyConsent(readConsent())
+    function syncConsent(event: StorageEvent) {
+      if (event.key !== consentKey && event.key !== null) return
+      const choice = readConsent()
+      applyConsent(choice)
+      setConsent(choice)
+    }
+    window.addEventListener('storage', syncConsent)
+    return () => window.removeEventListener('storage', syncConsent)
+  }, [])
+
+  function chooseConsent(choice: Consent) {
+    applyConsent(choice, true)
+    setConsent(choice)
+  }
 
   useEffect(() => {
     let current = true
@@ -94,6 +115,24 @@ function App() {
       preference('plan-to-' + workspace, to)
     }
   }, [from, to, rangeValid, workspace])
+
+  const validPrep = result && result.active.some(row => row.people > 0) &&
+    (result.materials.length > 0 || result.tools.length > 0)
+  const prepViewKey = validPrep ? from + ':' + to : null
+  const loaded = snapshot !== null
+  useEffect(() => {
+    if (loaded && consent === 'granted') observeScreen(page, workspace, prepViewKey)
+  }, [loaded, consent, page, workspace, prepViewKey])
+
+  function startPersonalSetup() {
+    if (!setupStarted.current) {
+      setupStarted.current = true
+      preference('personal-setup', 'started')
+      track('onboarding_start', page, 'personal')
+    }
+    finishOnboarding()
+    setPage('inventory')
+  }
 
   function finishOnboarding() {
     setOnboarded(true)
@@ -131,9 +170,34 @@ function App() {
   }
 
   async function save(edit: Editor) {
-    if (edit.kind === 'item') await persist({ ...data, items: upsert(data.items, { ...edit.row, name: edit.row.name.trim() }) })
-    if (edit.kind === 'course') await persist({ ...data, classes: upsert(data.classes, { ...edit.row, name: edit.row.name.trim() }) })
-    if (edit.kind === 'session') await persist({ ...data, sessions: upsert(data.sessions, edit.row) })
+    if (edit.kind === 'item') {
+      const row = { ...edit.row, name: edit.row.name.trim() }
+      const before = data.items.find(item => item.id === row.id)
+      await persist({ ...data, items: upsert(data.items, row) })
+      if (!before) track('inventory_create', page, workspace)
+      else if (before.name !== row.name || before.kind !== row.kind || before.unit !== row.unit ||
+        before.stock !== row.stock || before.pack !== row.pack) track('inventory_update', page, workspace)
+    }
+    if (edit.kind === 'course') {
+      const existed = data.classes.some(course => course.id === edit.row.id)
+      await persist({ ...data, classes: upsert(data.classes, { ...edit.row, name: edit.row.name.trim() }) })
+      if (!existed) track(edit.duplicate ? 'class_duplicate' : 'class_create', page, workspace)
+    }
+    if (edit.kind === 'session') {
+      const row = edit.row
+      const before = data.sessions.find(session => session.id === row.id)
+      await persist({ ...data, sessions: upsert(data.sessions, row) })
+      if (!before) track('session_create', page, workspace)
+      else if (before.classId !== row.classId || before.date !== row.date || before.start !== row.start ||
+        before.end !== row.end || before.people !== row.people || before.canceled !== row.canceled) {
+        track('session_update', page, workspace)
+      }
+      if (workspace === 'personal' && setupStarted.current && row.people > 0 && !row.canceled && lookup.get(row.classId)?.rules.length) {
+        setupStarted.current = false
+        preference('personal-setup', 'completed')
+        track('onboarding_complete', page, workspace)
+      }
+    }
     setNotice('저장했습니다.')
   }
 
@@ -157,7 +221,7 @@ function App() {
   }
 
   function duplicate(course: Course) {
-    setEditor({ kind: 'course', row: { ...course, id: crypto.randomUUID(), name: course.name.slice(0, 117) + ' 복사' } })
+    setEditor({ kind: 'course', duplicate: true, row: { ...course, id: crypto.randomUUID(), name: course.name.slice(0, 117) + ' 복사' } })
   }
 
   function quickStock(item: Item) {
@@ -174,12 +238,16 @@ function App() {
     } })
   }
 
-  async function openDemo(kind: 'workshop' | 'bakery') {
+  async function openDemo(kind: 'workshop' | 'bakery', firstRun = false) {
+    if (openingDemo.current || pending.current) return
+    openingDemo.current = true
+    if (firstRun) track('onboarding_start', page, kind)
     setError('')
     try {
       const saved = await load(kind)
       if (saved.revision === 0) await persist(demo(kind, localDate()), kind, saved)
-      switchSpace(kind)
+      const entering = workspace !== kind
+      if (entering) switchSpace(kind)
       const next = saved.data.sessions.filter(row => !row.canceled).map(row => row.date).sort()
       const start = next.length && !next.some(date => date >= today && date <= upcomingEnd)
         ? next.find(date => date >= today) ?? next[0] : today
@@ -188,7 +256,10 @@ function App() {
       setCalendarDate(start)
       finishOnboarding()
       setPage('plan')
+      if (entering) track('demo_open', 'plan', kind)
+      if (firstRun) track('onboarding_complete', 'plan', kind)
     } catch (err) { setError(String(err instanceof Error ? err.message : err)) }
+    finally { openingDemo.current = false }
   }
 
   function exportCsv() {
@@ -202,6 +273,7 @@ function App() {
       ...result.tools.map(row => ['도구', row.item.name, row.item.unit, row.needed, row.stock, row.shortage]),
     ]
     download('class-planner-' + workspace + '-' + from + '.csv', csv(rows), 'text/csv;charset=utf-8')
+    track('csv_export', page, workspace)
   }
 
   async function importFile(file?: File) {
@@ -211,6 +283,7 @@ function App() {
       const next = readBackup(await file.text(), workspace)
       setConfirm({ text: '현재 공간의 데이터를 백업 파일로 교체할까요?', action: async () => {
         await persist(next)
+        track('backup_restore', page, workspace)
         setNotice('백업을 복원했습니다.')
       } })
     } catch (err) { setError('복원할 수 없습니다. ' + (err instanceof Error ? err.message : '파일을 확인하세요.')) }
@@ -251,15 +324,19 @@ function App() {
       </header>
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="notice" role="status">{notice}</p>}
+      {consent === null && <section className="analytics-consent" aria-labelledby="analytics-consent-title">
+        <div><h2 id="analytics-consent-title">선택적 이용 분석</h2><p>동의하면 Google Analytics로 방문과 기능 이용을 측정합니다. 입력한 업무 데이터는 보내지 않습니다.</p></div>
+        <div className="header-actions"><button onClick={() => chooseConsent('denied')}>거부</button><button onClick={() => chooseConsent('granted')}>분석에 동의</button></div>
+      </section>}
       {!snapshot ? (!error && <p>불러오는 중…</p>) : <>
         {page === 'dashboard' && dashboard && <>
           {onboarding && <section className="welcome" aria-labelledby="welcome-title">
             <h2 id="welcome-title">첫 수업 준비를 시작하세요</h2>
             <p>재료와 재고를 등록하고 수업 일정을 잡으면, 필요한 준비량과 구매 목록을 계산합니다.</p>
             <div className="header-actions">
-              <button className="primary" onClick={() => { finishOnboarding(); setPage('inventory') }}>직접 시작하기</button>
-              <button disabled={busy} onClick={() => void openDemo('workshop')}>공방 예시 체험</button>
-              <button disabled={busy} onClick={() => void openDemo('bakery')}>베이킹 예시 체험</button>
+              <button className="primary" onClick={startPersonalSetup}>직접 시작하기</button>
+              <button disabled={busy} onClick={() => void openDemo('workshop', true)}>공방 예시 체험</button>
+              <button disabled={busy} onClick={() => void openDemo('bakery', true)}>베이킹 예시 체험</button>
               <button className="quiet" onClick={finishOnboarding}>건너뛰기</button>
             </div>
           </section>}
@@ -329,7 +406,11 @@ function App() {
               {checklist.length ? <ul className="checklist">{checklist.map(row => <li key={row.key}>
                 <label className="check"><input type="checkbox" checked={data.checked.includes(row.key)} disabled={busy} onChange={e => {
                   const checked = e.target.checked ? [...data.checked, row.key] : data.checked.filter(key => key !== row.key)
-                  void persist({ ...data, checked }).catch(err => setError(err.message))
+                  void persist({ ...data, checked }).then(() => {
+                    if (checkedCount < checklist.length && checklist.every(item => checked.includes(item.key))) {
+                      checklistCompleted(JSON.stringify(checklist.map(item => item.key).sort()), workspace)
+                    }
+                  }).catch(err => setError(err.message))
                 }} /><strong>{row.item.name}</strong><span>{row.detail}</span></label>
               </li>)}</ul> : <p className="muted">재료나 도구가 필요한 수업을 등록하면 목록이 만들어집니다.</p>}
             </section>
@@ -370,9 +451,19 @@ function App() {
         </section>}
         {page === 'data' && <>
           <section className="data-section"><h2>브라우저 저장</h2><p>데이터는 현재 브라우저에 저장되며 다른 기기와 동기화되지 않습니다. 브라우저 데이터를 지우기 전에 JSON 백업을 내려받으세요.</p></section>
+          <section className="data-section"><h2>개인정보 및 이용 분석</h2>
+            <p>업무 데이터는 이 브라우저의 IndexedDB에 저장됩니다. 선택적으로 동의하면 Google Analytics가 방문, 화면 전환, 기능 이용과 유입 범주를 측정하며 재방문을 구분하는 쿠키를 사용할 수 있습니다. 클래스명, 수량, 일정, 연락처와 백업 내용은 분석에 보내지 않습니다.</p>
+            <p>현재 분석 선택은 {consent === 'granted' ? '동의' : consent === 'denied' ? '거부' : '미선택'}입니다. 설정에서 언제든 바꿀 수 있습니다.</p>
+            {consent === 'granted'
+              ? <button onClick={() => chooseConsent('denied')}>분석 동의 철회</button>
+              : <button onClick={() => chooseConsent('granted')}>이용 분석 허용</button>}
+          </section>
           <section className="data-section"><h2>백업 및 복원</h2><p>현재 공간의 재고, 클래스, 일정, 체크리스트를 JSON 파일로 저장합니다.</p>
-            <div className="header-actions"><button onClick={() => download('class-planner-' + workspace + '-' + localDate() + '.json',
-              JSON.stringify({ version: 1, workspace, data }, null, 2), 'application/json')}>JSON 백업</button>
+            <div className="header-actions"><button onClick={() => {
+              download('class-planner-' + workspace + '-' + localDate() + '.json',
+                JSON.stringify({ version: 1, workspace, data }, null, 2), 'application/json')
+              track('backup_export', page, workspace)
+            }}>JSON 백업</button>
               <button disabled={busy} onClick={() => upload.current?.click()}>JSON 복원</button></div>
             <input ref={upload} type="file" accept=".json,application/json" aria-label="JSON 백업 파일" hidden onChange={e => {
               const file = e.target.files?.[0]

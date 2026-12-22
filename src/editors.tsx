@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { bases, basisNames, compatible, units, type Course, type Data, type Item, type Rule, type Session, type Unit } from './planner.ts'
 
-export type Editor = { kind: 'item'; row: Item; stockOnly?: boolean } | { kind: 'course'; row: Course } | { kind: 'session'; row: Session }
+export type Editor = { kind: 'item'; row: Item; stockOnly?: boolean } | { kind: 'course'; row: Course; duplicate?: boolean } | { kind: 'session'; row: Session }
 
 export function Modal({ title, children, close }: { title: string; children: ReactNode; close: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null)
@@ -47,7 +47,7 @@ export function EditForm({ editor, data, save, close, remove }: {
               onChange={e => setDraft({ ...draft, row: { ...draft.row, stock: e.target.value } })} />
           </label>
         </div> : <ItemFields item={draft.row} existing={existing} change={(row) => setDraft({ kind, row })} />)}
-        {kind === 'course' && <CourseFields course={draft.row} items={data.items} change={(row) => setDraft({ kind, row })} />}
+        {kind === 'course' && <CourseFields course={draft.row} items={data.items} change={(row) => setDraft({ ...draft, row })} />}
         {kind === 'session' && <SessionFields session={draft.row} courses={data.classes} change={(row) => setDraft({ kind, row })} />}
         {error && <p className="error" role="alert">{error}</p>}
       </div>
