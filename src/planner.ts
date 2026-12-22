@@ -79,7 +79,12 @@ export function validate(data: Data) {
     if (item.kind === 'tool') {
       requireValid(item.unit === '개' && stock % scale === 0n, '도구 재고는 정수 개수로 입력하세요.')
     } else {
-      requireValid(decimal(item.pack) > 0n, '구매 포장량은 0보다 커야 합니다.')
+      const pack = decimal(item.pack)
+      requireValid(pack > 0n, '구매 포장량은 0보다 커야 합니다.')
+      if (item.unit === '개') {
+        requireValid(stock % scale === 0n, '개 단위 보유량은 정수로 입력하세요.')
+        requireValid(pack % scale === 0n, '개 단위 구매 포장량은 정수로 입력하세요.')
+      }
     }
   }
   for (const course of data.classes) {
@@ -140,7 +145,7 @@ export function plan(data: Data, from: string, to: string) {
   const last = stamp(to) + 1440 * minute
 
   for (const session of data.sessions) {
-    if (session.canceled || session.date > to) continue
+    if (session.canceled || session.people === 0 || session.date > to) continue
     const course = courses.get(session.classId)!
     for (const rule of course.rules) {
       const item = items.get(rule.itemId)!
@@ -162,9 +167,10 @@ export function plan(data: Data, from: string, to: string) {
     }
   }
 
-  const materials = [...totals].map(([id, needed]) => {
+  const materials = [...totals].map(([id, total]) => {
     const item = items.get(id)!
     const { unit } = item
+    const needed = unit === '개' ? ceil(total, precision) * precision : total
     const stock = decimal(item.stock) * factors[unit] * percentScale
     const pack = decimal(item.pack) * factors[unit] * percentScale
     const shortage = needed > stock ? needed - stock : 0n

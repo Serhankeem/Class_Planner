@@ -107,12 +107,14 @@ test('18 취소 일정 제외', () => {
   const result = run(data)
   assert.deepEqual([result.sessions.length, result.active.length, result.people, result.materials[0].needed], [2, 1, 7, '700'])
 })
-test('19 예약 변경 및 0명 고정 소모', () => {
-  const data = fixture([{ ...material, basis: 'session' }, material])
+test('19 예약 변경 및 0명 재료·도구 제외', () => {
+  const data = fixture([{ ...material, basis: 'session' }, material, tool])
   data.sessions[0].people = 2
   assert.equal(run(data).materials[0].needed, '300')
   data.sessions[0].people = 0
-  assert.equal(run(data).materials[0].needed, '100')
+  const result = run(data)
+  assert.equal(result.sessions.length, 1)
+  assert.deepEqual([result.materials, result.tools], [[], []])
 })
 test('20 호환되지 않는 단위 차단', () => assert.throws(() => required({ unit: 'L' }), /호환/))
 test('21 음수 차단', () => assert.throws(() => required({ amount: '-1' }), /이상/))
@@ -134,3 +136,20 @@ test('24 도구 조별·배치별 정수 수량 및 기간 필터', () => {
   add(data, { date: '2026-06-18', people: 200 })
   assert.equal(run(data).tools[0].needed, '10')
 })
+
+test('25 개수 재료는 여유분 포함 합계를 올림한 뒤 재고와 포장량 계산', () => {
+  const data = fixture([{ ...material, unit: '개', amount: '1', basis: 'session', buffer: '10' }])
+  data.items[0] = { ...data.items[0], unit: '개', stock: '1', pack: '2' }
+  add(data)
+  const [{ needed, shortage, buy, packs }] = run(data).materials
+  assert.deepEqual([needed, shortage, buy, packs], ['3', '2', '2', '1'])
+})
+for (const [field, label] of [['stock', '재고'], ['pack', '구매 포장량']] as const) {
+  test('개수 재료 정수 검증 — ' + label, () => {
+    const data = fixture([{ ...material, unit: '개' }])
+    data.items[0] = { ...data.items[0], unit: '개', stock: '1', pack: '2' }
+    assert.doesNotThrow(() => validate(data))
+    data.items[0][field] = '1.5'
+    assert.throws(() => validate(data), /정수/)
+  })
+}

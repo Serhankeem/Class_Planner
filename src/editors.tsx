@@ -40,7 +40,7 @@ export function EditForm({ editor, data, save, close }: {
   return <Modal title={name + (existing ? ' 수정' : ' 추가')} close={() => { if (!busy) close() }}>
     <form onSubmit={submit}>
       <div className="dialog-body">
-        {kind === 'item' && <ItemFields item={draft.row} change={(row) => setDraft({ kind, row })} />}
+        {kind === 'item' && <ItemFields item={draft.row} existing={existing} change={(row) => setDraft({ kind, row })} />}
         {kind === 'course' && <CourseFields course={draft.row} items={data.items} change={(row) => setDraft({ kind, row })} />}
         {kind === 'session' && <SessionFields session={draft.row} courses={data.classes} change={(row) => setDraft({ kind, row })} />}
         {error && <p className="error" role="alert">{error}</p>}
@@ -50,15 +50,16 @@ export function EditForm({ editor, data, save, close }: {
   </Modal>
 }
 
-function ItemFields({ item, change }: { item: Item; change: (item: Item) => void }) {
+function ItemFields({ item, existing, change }: { item: Item; existing: boolean; change: (item: Item) => void }) {
   return <div className="fields">
     <label className="full">이름<input required maxLength={120} value={item.name} onChange={e => change({ ...item, name: e.target.value })} /></label>
     <label>유형<select aria-label="유형" value={item.kind} onChange={e => change({ ...item, kind: e.target.value as Item['kind'], unit: e.target.value === 'tool' ? '개' : item.unit })}>
-      <option value="material">재료</option><option value="tool">도구</option>
+      <option value="material">재료</option><option value="tool" disabled={existing && item.unit !== '개'}>도구</option>
     </select></label>
-    <label>단위<select aria-label="단위" disabled={item.kind === 'tool'} value={item.unit} onChange={e => change({ ...item, unit: e.target.value as Unit })}>
+    <label>단위<select aria-label="단위" disabled={existing || item.kind === 'tool'} value={item.unit} onChange={e => change({ ...item, unit: e.target.value as Unit })}>
       {units.map(unit => <option key={unit}>{unit}</option>)}
     </select></label>
+    {existing && <small className="full">등록된 재고의 단위는 변경할 수 없습니다.</small>}
     <label>보유량<input required inputMode="decimal" pattern={item.kind === 'tool' ? '[0-9]{1,12}' : decimalPattern} value={item.stock} onChange={e => change({ ...item, stock: e.target.value })} /></label>
     {item.kind === 'material' && <label>구매 포장량<input required inputMode="decimal" pattern={decimalPattern} value={item.pack} onChange={e => change({ ...item, pack: e.target.value })} /></label>}
   </div>
