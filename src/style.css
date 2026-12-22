@@ -213,3 +213,10 @@ button.calendar-session.canceled { background: #f3f1ee; border-color: var(--line
   .session-prep summary span { display: block; margin: 5px 0 0 15px; }
 }
 .notice { margin: 0 0 12px; color: var(--accent); font-size: 14px; }
+.analytics-consent {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px 16px; margin: 0 0 18px; padding: 12px 14px; border: 1px solid var(--line);
+  border-radius: 5px; background: var(--paper);
+}
+.analytics-consent h2 { font-size: 15px; }
+.analytics-consent p { margin-top: 4px; font-size: 13px; color: var(--muted); }
