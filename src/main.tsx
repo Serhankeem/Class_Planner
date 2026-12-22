@@ -1,17 +1,20 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import 'pretendard/dist/web/variable/pretendardvariable.css'
 import './style.css'
 import { addDays, demo, localDate } from './demo.ts'
 import { EditForm, Modal, type Editor } from './editors.tsx'
 import { basisNames, empty, plan, validDate, type Course, type Data, type Item, type Session } from './planner.ts'
-import { csv, download, load, readBackup, write, type Snapshot, type Workspace } from './storage.ts'
+import { csv, download, load, loadDraft, readBackup, saveDraft, write, type Snapshot, type Workspace } from './storage.ts'
 
 import { applyConsent, checklistCompleted, consentKey, event as track, observeScreen, readConsent, type Consent } from './analytics.ts'
 import { displayDate, Schedule, type CalendarView } from './schedule.tsx'
 
-const nav = { dashboard: '대시보드', schedule: '수업 일정', classes: '클래스 관리', inventory: '재고 관리', plan: '준비 계획', data: '설정' }
-type Page = keyof typeof nav
+import { calculateDraft, createTemplate, draftFromTemplate, emptyDraft, type Draft, type Template } from './quick-plan.ts'
+import { QuickWorkspace } from './quick-workspace.tsx'
+
+const nav = { quick: '재료 준비', classes: '저장된 클래스', schedule: '수업 일정', inventory: '재고 관리', dashboard: '운영 현황', data: '설정' }
+type Page = keyof typeof nav | 'plan'
 const workspaces = { personal: '내 작업', workshop: '공방 예시', bakery: '베이킹 예시' }
 
 function preference(key: string, value?: string) {
@@ -52,7 +55,7 @@ function upsert<T extends { id: string }>(rows: T[], edited: T) {
 function App() {
   const [consent, setConsent] = useState(readConsent)
   const setupStarted = useRef(preference('personal-setup') === 'started')
-  const [page, setPage] = useState<Page>('dashboard')
+  const [page, setPage] = useState<Page>('quick')
   const [workspace, setWorkspace] = useState<Workspace>(() => {
     try {
       const saved = localStorage.getItem('class-planner-space')
@@ -60,10 +63,10 @@ function App() {
     } catch { /* IndexedDB availability is surfaced on load. */ }
     return 'personal'
   })
-  const [onboarded, setOnboarded] = useState(() => preference('onboarded') === 'yes')
   const [calendarView, setCalendarView] = useState<CalendarView>(() => preference('calendar-view') === 'month' ? 'month' : 'week')
   const [calendarDate, setCalendarDate] = useState(localDate)
   const [search, setSearch] = useState('')
+  const [draft, setDraft] = useState<Draft | null>(null)
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
   const [confirm, setConfirm] = useState<{ text: string; label?: string; action: () => Promise<void> } | null>(null)
@@ -98,10 +101,13 @@ function App() {
     let current = true
     load(workspace).then((saved) => { if (current) setSnapshot(saved) })
       .catch(() => { if (current) setError('브라우저에서 저장소를 열 수 없습니다.') })
+    loadDraft(workspace).then(saved => { if (current) setDraft(saved ?? emptyDraft()) })
+      .catch(() => { if (current) setError('임시 준비 목록을 불러올 수 없습니다.') })
     return () => { current = false }
   }, [workspace])
 
   const data = snapshot?.data ?? empty()
+  const calculation = useMemo(() => draft && page === 'quick' ? calculateDraft(draft) : null, [draft, page])
   const lookup = new Map(data.classes.map(course => [course.id, course]))
   const rangeValid = validDate(from) && validDate(to) && from <= to
   const result = page === 'plan' && rangeValid ? plan(data, from, to) : null
@@ -118,25 +124,42 @@ function App() {
 
   const validPrep = result && result.active.some(row => row.people > 0) &&
     (result.materials.length > 0 || result.tools.length > 0)
-  const prepViewKey = validPrep ? from + ':' + to : null
+  const prepViewKey = workspace !== 'personal' ? null
+    : calculation?.ready ? 'quick' : validPrep ? from + ':' + to : null
   const loaded = snapshot !== null
   useEffect(() => {
     if (loaded && consent === 'granted') observeScreen(page, workspace, prepViewKey)
   }, [loaded, consent, page, workspace, prepViewKey])
 
-  function startPersonalSetup() {
-    if (!setupStarted.current) {
+  function updateDraft(next: Draft) {
+    if (workspace === 'personal' && !setupStarted.current && preference('onboarded') !== 'yes' && next.materials.length) {
       setupStarted.current = true
       preference('personal-setup', 'started')
-      track('onboarding_start', page, 'personal')
+      track('onboarding_start', 'quick', 'personal')
     }
-    finishOnboarding()
-    setPage('inventory')
+    setDraft(next)
+    return saveDraft(workspace, next).then(() => {
+      if (workspace === 'personal' && setupStarted.current && calculateDraft(next).ready) completeSetup('quick')
+    }).catch(() => setError('준비 목록을 임시 저장할 수 없습니다.'))
   }
 
-  function finishOnboarding() {
-    setOnboarded(true)
+  function completeSetup(screen: Page) {
+    setupStarted.current = false
+    preference('personal-setup', 'completed')
     preference('onboarded', 'yes')
+    track('onboarding_complete', screen, 'personal')
+  }
+
+  function useTemplate(template: Template) {
+    const apply = async () => {
+      await updateDraft(draftFromTemplate(template, data.items))
+      setPage('quick')
+    }
+    if (draft?.materials.length || draft?.name || draft?.people) {
+      setConfirm({ text: '작성 중인 준비 목록을 이 템플릿으로 바꿀까요?', action: apply })
+    } else {
+      void apply()
+    }
   }
 
   function showUpcomingPlan() {
@@ -145,13 +168,13 @@ function App() {
     setPage('plan')
   }
 
-  async function persist(next: Data, space = workspace, published?: Snapshot) {
+  async function persist(next: Data, space = workspace, published?: Snapshot, draftToSave?: Draft) {
     if (pending.current || (!snapshot && !published)) throw new Error('저장이 진행 중입니다. 잠시 후 다시 시도하세요.')
     pending.current = true
     setBusy(true)
     setError('')
     try {
-      const saved = await write(space, published ?? snapshot!, next)
+      const saved = await write(space, published ?? snapshot!, next, draftToSave)
       if (space === workspace) setSnapshot(saved)
       return saved
     } finally { pending.current = false; setBusy(false) }
@@ -160,6 +183,7 @@ function App() {
   function switchSpace(space: Workspace) {
     if (space === workspace || pending.current) return
     setSnapshot(null)
+    setDraft(null)
     setError('')
     setNotice('')
     setEditor(null)
@@ -193,9 +217,7 @@ function App() {
         track('session_update', page, workspace)
       }
       if (workspace === 'personal' && setupStarted.current && row.people > 0 && !row.canceled && lookup.get(row.classId)?.rules.length) {
-        setupStarted.current = false
-        preference('personal-setup', 'completed')
-        track('onboarding_complete', page, workspace)
+        completeSetup(page)
       }
     }
     setNotice('저장했습니다.')
@@ -238,10 +260,9 @@ function App() {
     } })
   }
 
-  async function openDemo(kind: 'workshop' | 'bakery', firstRun = false) {
+  async function openDemo(kind: 'workshop' | 'bakery') {
     if (openingDemo.current || pending.current) return
     openingDemo.current = true
-    if (firstRun) track('onboarding_start', page, kind)
     setError('')
     try {
       const saved = await load(kind)
@@ -254,10 +275,8 @@ function App() {
       setFrom(start)
       setTo(addDays(start, 6))
       setCalendarDate(start)
-      finishOnboarding()
       setPage('plan')
       if (entering) track('demo_open', 'plan', kind)
-      if (firstRun) track('onboarding_complete', 'plan', kind)
     } catch (err) { setError(String(err instanceof Error ? err.message : err)) }
     finally { openingDemo.current = false }
   }
@@ -273,7 +292,7 @@ function App() {
       ...result.tools.map(row => ['도구', row.item.name, row.item.unit, row.needed, row.stock, row.shortage]),
     ]
     download('class-planner-' + workspace + '-' + from + '.csv', csv(rows), 'text/csv;charset=utf-8')
-    track('csv_export', page, workspace)
+    if (workspace === 'personal') track('csv_export', page, workspace)
   }
 
   async function importFile(file?: File) {
@@ -293,30 +312,29 @@ function App() {
   const checkedCount = checklist.filter(row => data.checked.includes(row.key)).length
   const dashboardChecklist = dashboard ? preparationChecklist(dashboard, today, upcomingEnd) : []
   const dashboardChecked = dashboardChecklist.filter(row => data.checked.includes(row.key)).length
-  const onboarding = !onboarded && workspace === 'personal' && !data.items.length && !data.classes.length && !data.sessions.length
   const visibleItems = data.items.filter(row => row.kind === inventoryKind && row.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()))
 
   return <div className="shell">
     <a className="skip-link" href="#content">본문으로 이동</a>
     <aside className="sidebar">
-      <button className="brand" onClick={() => setPage('dashboard')}>클래스 플래너</button>
+      <button className="brand" onClick={() => setPage('quick')}>클래스 플래너</button>
       <div className="space-picker"><label htmlFor="space">작업 공간</label><select id="space" aria-label="작업 공간" value={workspace} disabled={busy || !snapshot}
         onChange={event => {
           const space = event.target.value as Workspace
-          if (space === 'personal') { switchSpace(space); setCalendarDate(today); setPage('dashboard') }
+          if (space === 'personal') { switchSpace(space); setCalendarDate(today); setPage('quick') }
           else void openDemo(space)
         }}><option value="personal">내 작업</option>{workspace !== 'personal' && <option value={workspace}>{workspaces[workspace]}</option>}</select></div>
-      <nav aria-label="주 메뉴">{(Object.keys(nav) as Page[]).map(key =>
-        <button key={key} className={page === key ? 'selected' : ''} aria-current={page === key ? 'page' : undefined}
+      <nav aria-label="주 메뉴">{(Object.keys(nav) as (keyof typeof nav)[]).map(key =>
+        <button key={key} className={page === key || (page === 'plan' && key === 'dashboard') ? 'selected' : ''} aria-current={page === key || (page === 'plan' && key === 'dashboard') ? 'page' : undefined}
           onClick={() => { setPage(key); setError(''); setNotice('') }}>{nav[key]}</button>)}</nav>
       <div className="side-footer"><span>공개 데모</span><span>이 브라우저에 저장</span></div>
     </aside>
     <main id="content" tabIndex={-1}>
       <header className="page-header">
-        <div><h1>{nav[page]}</h1><span className={'context' + (workspace === 'personal' ? '' : ' sample')}>{workspace === 'personal' ? '내 작업 공간' : workspaces[workspace] + ' · 가상 데이터'}</span><span className="mobile-demo">공개 데모</span></div>
+        <div><h1>{page === 'plan' ? '기간별 준비 계획' : nav[page]}</h1><span className={'context' + (workspace === 'personal' ? '' : ' sample')}>{workspace === 'personal' ? '내 작업 공간' : workspaces[workspace] + ' · 가상 데이터'}</span><span className="mobile-demo">공개 데모</span></div>
         <div className="header-actions">
-          {page === 'dashboard' && <><button disabled={!snapshot} onClick={showUpcomingPlan}>준비 계획 확인</button><button className="primary" disabled={!snapshot || busy} onClick={() => addSession()}>+ 수업 추가</button></>}
-          {page === 'plan' && <button disabled={!snapshot || !result} onClick={exportCsv}>CSV 내보내기</button>}
+          {page === 'dashboard' && <><button disabled={!snapshot} onClick={() => setPage('plan')}>기간별 준비 계획</button><button className="primary" disabled={!snapshot || busy} onClick={() => addSession()}>+ 수업 추가</button></>}
+          {page === 'plan' && <><button onClick={() => setPage('dashboard')}>운영 현황</button><button disabled={!snapshot || !result} onClick={exportCsv}>CSV 내보내기</button></>}
           {page === 'schedule' && <button className="primary" disabled={!snapshot || busy} onClick={() => addSession(calendarDate)}>+ 일정 추가</button>}
           {page === 'classes' && <button className="primary" disabled={!snapshot || busy} onClick={addClass}>+ 클래스 추가</button>}
           {page === 'inventory' && <button className="primary" disabled={!snapshot || busy} onClick={addItem}>+ 재고 추가</button>}
@@ -329,23 +347,13 @@ function App() {
         <div className="header-actions"><button onClick={() => chooseConsent('denied')}>거부</button><button onClick={() => chooseConsent('granted')}>분석에 동의</button></div>
       </section>}
       {!snapshot ? (!error && <p>불러오는 중…</p>) : <>
+        {page === 'quick' && (draft && calculation ? <QuickWorkspace key={workspace}
+          draft={draft} calculation={calculation} items={data.items} templateCount={data.templates?.length ?? 0}
+          change={next => { void updateDraft(next) }} templates={() => setPage('classes')}
+          save={async () => { await persist({ ...data, templates: [...(data.templates ?? []), createTemplate(draft)] }) }}
+          exported={() => { if (workspace === 'personal') track('csv_export', 'quick', workspace) }} />
+          : !error && <p>준비 목록을 불러오는 중…</p>)}
         {page === 'dashboard' && dashboard && <>
-          {onboarding && <section className="welcome" aria-labelledby="welcome-title">
-            <h2 id="welcome-title">첫 수업 준비를 시작하세요</h2>
-            <p>재료와 재고를 등록하고 수업 일정을 잡으면, 필요한 준비량과 구매 목록을 계산합니다.</p>
-            <div className="header-actions">
-              <button className="primary" onClick={startPersonalSetup}>직접 시작하기</button>
-              <button disabled={busy} onClick={() => void openDemo('workshop', true)}>공방 예시 체험</button>
-              <button disabled={busy} onClick={() => void openDemo('bakery', true)}>베이킹 예시 체험</button>
-              <button className="quiet" onClick={finishOnboarding}>건너뛰기</button>
-            </div>
-          </section>}
-          {!onboarding && !data.sessions.length && <div className="workflow">
-            <strong>첫 수업 등록</strong>
-            <button onClick={() => setPage('inventory')}>재고 등록</button>
-            <button onClick={() => setPage('classes')}>클래스 설정</button>
-            <button onClick={() => setPage('schedule')}>일정 등록</button>
-          </div>}
           <div className="section-head summary-heading"><h2>오늘부터 7일</h2><span>{today} – {upcomingEnd}</span></div>
           <dl className="metrics">
             <div><dt>예정 수업</dt><dd>{num(dashboard.active.length)}<small> 회</small></dd></div>
@@ -417,6 +425,18 @@ function App() {
           </>}
         </>}
         {page === 'classes' && <section>
+          <div className="section-head"><h2>재료 준비 템플릿</h2></div>
+          <Table headers={['템플릿', '참여 인원', '재료 수', '관리']} emptyText="재료 준비 화면에서 저장한 템플릿이 여기에 표시됩니다.">
+            {(data.templates ?? []).map(template => <tr key={template.id}>
+              <th scope="row">{template.name}</th><td>{num(template.people)}명</td><td>{template.materials.length}종</td>
+              <td><div className="row-actions"><button onClick={() => useTemplate(template)} disabled={!draft || busy}>불러오기</button>
+                <button className="quiet danger" onClick={() => setConfirm({
+                  text: template.name + ' 템플릿을 삭제할까요?',
+                  action: async () => { await persist({ ...data, templates: data.templates?.filter(row => row.id !== template.id) }) },
+                })}>삭제</button></div></td>
+            </tr>)}
+          </Table>
+          <div className="section-head registered-classes"><h2>일정에 사용하는 클래스</h2></div>
           <div className="workflow"><span>{data.items.length ? '클래스를 설정한 뒤 일정에 등록하세요.' : '수업에 사용할 재료와 도구를 먼저 등록하세요.'}</span>
             <button onClick={() => setPage(data.items.length ? 'schedule' : 'inventory')}>{data.items.length ? '수업 일정으로' : '재고 관리로'}</button></div>
           <Table headers={['클래스', '재료 및 도구', '정리 시간', '관리']} emptyText="등록된 클래스가 없습니다.">
@@ -458,7 +478,7 @@ function App() {
               ? <button onClick={() => chooseConsent('denied')}>분석 동의 철회</button>
               : <button onClick={() => chooseConsent('granted')}>이용 분석 허용</button>}
           </section>
-          <section className="data-section"><h2>백업 및 복원</h2><p>현재 공간의 재고, 클래스, 일정, 체크리스트를 JSON 파일로 저장합니다.</p>
+          <section className="data-section"><h2>백업 및 복원</h2><p>현재 공간의 재고, 클래스, 일정, 체크리스트와 저장한 템플릿을 JSON 파일로 백업합니다. 작성 중인 임시 목록은 이 브라우저에 따로 저장됩니다.</p>
             <div className="header-actions"><button onClick={() => {
               download('class-planner-' + workspace + '-' + localDate() + '.json',
                 JSON.stringify({ version: 1, workspace, data }, null, 2), 'application/json')
@@ -475,11 +495,16 @@ function App() {
             <div className="header-actions"><button disabled={busy} onClick={() => void openDemo('workshop')}>공방 예시 열기</button>
               <button disabled={busy} onClick={() => void openDemo('bakery')}>베이킹 예시 열기</button></div>
           </section>
-          {workspace === 'personal' && <section className="data-section"><h2>내 작업 초기화</h2><p>내 작업의 재고, 클래스, 일정 및 체크리스트를 지웁니다.</p>
+          {workspace === 'personal' && <section className="data-section"><h2>내 작업 초기화</h2><p>내 작업의 재고, 클래스, 일정, 체크리스트, 템플릿과 임시 준비 목록을 지웁니다.</p>
             <button className="danger" disabled={busy} onClick={() => setConfirm({
               text: '내 작업의 모든 데이터를 삭제할까요? 복원하려면 별도의 JSON 백업이 필요합니다.',
               label: '내 작업 데이터 삭제',
-              action: async () => { await persist(empty()); setNotice('내 작업을 초기화했습니다.') },
+              action: async () => {
+                const cleared = emptyDraft()
+                await persist(empty(), workspace, undefined, cleared)
+                setDraft(cleared)
+                setNotice('내 작업을 초기화했습니다.')
+              },
             })}>내 작업 초기화</button>
           </section>}
         </>}

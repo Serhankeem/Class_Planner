@@ -5,7 +5,7 @@ const site = 'https://serhankeem.github.io/Class_Planner/'
 export const consentKey = 'class-planner-analytics-consent-v1'
 const disableFlag = 'ga-disable-G-7D5H1G0X6P'
 const screens = {
-  dashboard: 'Dashboard', schedule: 'Schedule', classes: 'Classes',
+  quick: 'Material Preparation', dashboard: 'Operations', schedule: 'Schedule', classes: 'Classes',
   inventory: 'Inventory', plan: 'Preparation', data: 'Settings',
 } as const
 type Screen = keyof typeof screens

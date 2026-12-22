@@ -1,3 +1,5 @@
+import type { Template } from './quick-plan.ts'
+
 export const units = ['g', 'kg', 'ml', 'L', '개'] as const
 export type Unit = typeof units[number]
 export const bases = ['person', 'group', 'session', 'batch'] as const
@@ -14,7 +16,7 @@ export type Course = { id: string; name: string; cleanup: number; rules: Rule[] 
 export type Session = {
   id: string; classId: string; date: string; start: string; end: string; people: number; canceled: boolean
 }
-export type Data = { items: Item[]; classes: Course[]; sessions: Session[]; checked: string[] }
+export type Data = { items: Item[]; classes: Course[]; sessions: Session[]; checked: string[]; templates?: Template[] }
 export const empty = (): Data => ({ items: [], classes: [], sessions: [], checked: [] })
 
 const scale = 1_000_000n
