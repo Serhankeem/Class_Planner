@@ -12,7 +12,7 @@
 ## 보고서와 유입 링크
 
 - 사용자 수는 보고서에서 1일·7일·30일 범위로 조회하고, 유입은 획득 보고서의 **세션 소스/매체 및 캠페인**으로 비교합니다.
-- 최초 설정은 유입경로 탐색에서 `onboarding_start → inventory_create → class_create → session_create → onboarding_complete`를 `workspace_type=personal`로 필터링합니다. 예시 체험은 `onboarding_start → demo_open → onboarding_complete`로 따로 봅니다. 직접 시작의 완료는 재료 또는 도구가 연결된 클래스의 1명 이상 수업을 저장했을 때 집계합니다.
+- 첫 재료 준비는 유입경로 탐색에서 `onboarding_start → onboarding_complete`를 `workspace_type=personal`로 필터링합니다. 첫 재료 추가로 시작하며 유효한 목록의 첫 임시 저장으로 완료합니다. `prep_plan_view`와 `csv_export`는 내 작업 공간에서만 기록합니다. 예시 체험은 `demo_open`으로 따로 봅니다.
 - 클래스 등록, 준비 계획 및 CSV 이용률은 `class_create`, `prep_plan_view`, `csv_export`의 고유 사용자 수를 같은 기간의 사용자 수와 비교합니다. 실제 작업 공간 기능은 `workspace_type=personal`로 필터링합니다. 재방문은 유지 보고서, 재사용은 별도 세션에서 핵심 이벤트가 다시 발생한 사용자를 탐색하여 확인합니다. 동의하지 않은 방문과 동의 이전 행동은 분모·분자 모두에서 제외됩니다.
 
 아래 링크의 캠페인은 사전 정의한 값만 인식합니다.
